@@ -1,0 +1,470 @@
+
+#include <SoftwareSerial.h>
+#include <TinyGPSPlus.h>
+#include <SPI.h>
+#include <SD.h>
+
+// ==========================================
+// 1. PIN CONFIGURATION
+// ==========================================
+
+// Ultrasonic Sensor 1
+#define TRIG1 4
+#define ECHO1 5
+
+// Ultrasonic Sensor 2
+#define TRIG2 6
+#define ECHO2 7
+
+// GSM SIM800L
+SoftwareSerial gsm(8, 9);  // Arduino RX, TX
+
+// GPS NEO-6M
+SoftwareSerial gpsSerial(2, 3); // Arduino RX, TX
+TinyGPSPlus gps;
+
+// Moisture Sensor
+#define MOISTURE_PIN A0
+
+// SD Card
+#define SD_CS 10
+
+// ==========================================
+// 2. SYSTEM CONFIGURATION
+// ==========================================
+
+// Mobile number for SMS alerts
+const char PHONE_NUMBER[] = "+919453338826";
+
+// Bin distance calibration
+const float EMPTY_DISTANCE_CM = 30.0;
+const float FULL_DISTANCE_CM = 5.0;
+
+// Waste alert threshold
+const int FILL_ALERT_LEVEL = 80;
+
+// Moisture threshold
+const int MOISTURE_WET_THRESHOLD = 500;
+
+// SD logging interval
+const unsigned long LOG_INTERVAL = 60000;
+
+// ==========================================
+// 3. GLOBAL VARIABLES
+// ==========================================
+
+float distance1 = 0;
+float distance2 = 0;
+float averageDistance = -1;
+
+int fillLevel = -1;
+int moistureValue = 0;
+
+bool fillAlertSent = false;
+bool moistureAlertSent = false;
+
+bool sdAvailable = false;
+
+unsigned long lastLogTime = 0;
+
+// ==========================================
+// 4. ULTRASONIC DISTANCE FUNCTION
+// ==========================================
+
+float readDistance(int trigPin, int echoPin) {
+
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration =
+      pulseIn(echoPin, HIGH, 30000);
+
+  if (duration == 0) {
+    return -1;
+  }
+
+  float distance = duration * 0.0343 / 2.0;
+
+  if (distance < 2 || distance > 400) {
+    return -1;
+  }
+
+  return distance;
+}
+
+// ==========================================
+// 5. WASTE FILL LEVEL CALCULATION
+// ==========================================
+
+int calculateFillLevel(float distance) {
+
+  if (distance < 0) {
+    return -1;
+  }
+
+  float percentage =
+      ((EMPTY_DISTANCE_CM - distance) /
+      (EMPTY_DISTANCE_CM - FULL_DISTANCE_CM)) * 100.0;
+
+  percentage = constrain(percentage, 0, 100);
+
+  return (int)(percentage + 0.5);
+}
+
+// ==========================================
+// 6. GSM SMS FUNCTION
+// ==========================================
+
+void sendSMS(String message) {
+
+  gsm.listen();
+
+  gsm.println("AT");
+  delay(500);
+
+  gsm.println("AT+CMGF=1");
+  delay(500);
+
+  gsm.print("AT+CMGS=\"");
+  gsm.print(PHONE_NUMBER);
+  gsm.println("\"");
+
+  delay(1000);
+
+  gsm.print(message);
+
+  delay(300);
+
+  gsm.write(26);
+
+  delay(5000);
+
+  Serial.println("SMS command completed.");
+
+  gpsSerial.listen();
+}
+
+// ==========================================
+// 7. GPS LOCATION FUNCTION
+// ==========================================
+
+String getGPSLocation() {
+
+  if (gps.location.isValid() &&
+      gps.location.age() < 10000) {
+
+    String latitude =
+        String(gps.location.lat(), 6);
+
+    String longitude =
+        String(gps.location.lng(), 6);
+
+    return "Lat: " + latitude +
+           ", Lon: " + longitude;
+  }
+
+  return "GPS location unavailable";
+}
+
+// ==========================================
+// 8. SD CARD DATA LOGGING
+// ==========================================
+
+void saveToSD() {
+
+  if (!sdAvailable) {
+    return;
+  }
+
+  File dataFile =
+      SD.open("WASTE.CSV", FILE_WRITE);
+
+  if (dataFile) {
+
+    dataFile.print(millis());
+    dataFile.print(",");
+
+    dataFile.print(distance1);
+    dataFile.print(",");
+
+    dataFile.print(distance2);
+    dataFile.print(",");
+
+    dataFile.print(fillLevel);
+    dataFile.print(",");
+
+    dataFile.print(moistureValue);
+    dataFile.print(",");
+
+    dataFile.println(getGPSLocation());
+
+    dataFile.close();
+
+    Serial.println("Data saved to SD card.");
+  }
+
+  else {
+
+    Serial.println("SD card write failed.");
+  }
+}
+
+// ==========================================
+// 9. SETUP FUNCTION
+// ==========================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  // Ultrasonic sensor pins
+  pinMode(TRIG1, OUTPUT);
+  pinMode(ECHO1, INPUT);
+
+  pinMode(TRIG2, OUTPUT);
+  pinMode(ECHO2, INPUT);
+
+  // Moisture sensor
+  pinMode(MOISTURE_PIN, INPUT);
+
+  // GPS initialization
+  gpsSerial.begin(9600);
+  gpsSerial.listen();
+
+  // GSM initialization
+  gsm.begin(9600);
+
+  Serial.println();
+  Serial.println("SMART WASTE MONITORING SYSTEM");
+  Serial.println("--------------------------------");
+
+  // SD card initialization
+  if (SD.begin(SD_CS)) {
+
+    sdAvailable = true;
+
+    Serial.println("SD Card initialized.");
+
+    if (!SD.exists("WASTE.CSV")) {
+
+      File file =
+          SD.open("WASTE.CSV", FILE_WRITE);
+
+      if (file) {
+
+        file.println(
+          "Time,Distance1,Distance2,FillLevel,Moisture,GPS"
+        );
+
+        file.close();
+      }
+    }
+  }
+
+  else {
+
+    Serial.println("SD Card initialization failed.");
+  }
+
+  // GSM initialization
+  gsm.listen();
+
+  delay(2000);
+
+  gsm.println("AT");
+  delay(1000);
+
+  gsm.println("ATE0");
+  delay(500);
+
+  gsm.println("AT+CMGF=1");
+  delay(500);
+
+  gpsSerial.listen();
+
+  Serial.println("System initialization completed.");
+  Serial.println("--------------------------------");
+}
+
+// ==========================================
+// 10. MAIN LOOP
+// ==========================================
+
+void loop() {
+
+  // ----------------------------------------
+  // GPS DATA PROCESSING
+  // ----------------------------------------
+
+  gpsSerial.listen();
+
+  while (gpsSerial.available()) {
+
+    gps.encode(gpsSerial.read());
+  }
+
+  // ----------------------------------------
+  // READ ULTRASONIC SENSOR 1
+  // ----------------------------------------
+
+  distance1 = readDistance(TRIG1, ECHO1);
+
+  delay(50);
+
+  // ----------------------------------------
+  // READ ULTRASONIC SENSOR 2
+  // ----------------------------------------
+
+  distance2 = readDistance(TRIG2, ECHO2);
+
+  // ----------------------------------------
+  // SENSOR FUSION
+  // ----------------------------------------
+
+  if (distance1 > 0 && distance2 > 0) {
+
+    averageDistance =
+        (distance1 + distance2) / 2.0;
+  }
+
+  else if (distance1 > 0) {
+
+    averageDistance = distance1;
+  }
+
+  else if (distance2 > 0) {
+
+    averageDistance = distance2;
+  }
+
+  else {
+
+    averageDistance = -1;
+  }
+
+  // ----------------------------------------
+  // CALCULATE WASTE FILL LEVEL
+  // ----------------------------------------
+
+  fillLevel =
+      calculateFillLevel(averageDistance);
+
+  // ----------------------------------------
+  // READ MOISTURE SENSOR
+  // ----------------------------------------
+
+  moistureValue = analogRead(MOISTURE_PIN);
+
+  bool isWet =
+      (moistureValue < MOISTURE_WET_THRESHOLD);
+
+  // ----------------------------------------
+  // DISPLAY SENSOR INFORMATION
+  // ----------------------------------------
+
+  Serial.println();
+  Serial.println("====== SMART BIN STATUS ======");
+
+  Serial.print("Sensor 1: ");
+  Serial.print(distance1);
+  Serial.println(" cm");
+
+  Serial.print("Sensor 2: ");
+  Serial.print(distance2);
+  Serial.println(" cm");
+
+  Serial.print("Average Distance: ");
+  Serial.print(averageDistance);
+  Serial.println(" cm");
+
+  Serial.print("Waste Fill Level: ");
+
+  if (fillLevel >= 0) {
+
+    Serial.print(fillLevel);
+    Serial.println("%");
+  }
+
+  else {
+
+    Serial.println("Sensor Error");
+  }
+
+  Serial.print("Moisture Value: ");
+  Serial.println(moistureValue);
+
+  Serial.print("Moisture Status: ");
+  Serial.println(isWet ? "WET" : "DRY");
+
+  Serial.print("GPS Location: ");
+  Serial.println(getGPSLocation());
+
+  // ----------------------------------------
+  // HIGH FILL LEVEL ALERT
+  // ----------------------------------------
+
+  if (fillLevel >= FILL_ALERT_LEVEL &&
+      !fillAlertSent) {
+
+    String message =
+        "SMART BIN ALERT: Waste fill level is " +
+        String(fillLevel) +
+        "%. Collection required. " +
+        getGPSLocation();
+
+    sendSMS(message);
+
+    fillAlertSent = true;
+  }
+
+  // Reset fill alert when bin is emptied
+  if (fillLevel >= 0 && fillLevel < 30) {
+
+    fillAlertSent = false;
+  }
+
+  // ----------------------------------------
+  // MOISTURE ALERT
+  // ----------------------------------------
+
+  if (isWet && !moistureAlertSent) {
+
+    String message =
+        "SMART BIN ALERT: Moisture detected. " +
+        getGPSLocation();
+
+    sendSMS(message);
+
+    moistureAlertSent = true;
+  }
+
+  // Reset moisture alert when dry
+  if (!isWet) {
+
+    moistureAlertSent = false;
+  }
+
+  // ----------------------------------------
+  // SAVE DATA TO SD CARD
+  // ----------------------------------------
+
+  if (millis() - lastLogTime >= LOG_INTERVAL) {
+
+    saveToSD();
+
+    lastLogTime = millis();
+  }
+
+  // ----------------------------------------
+  // SYSTEM STATUS
+  // ----------------------------------------
+
+  Serial.println("------------------------------");
+
+  delay(1000);
+}
